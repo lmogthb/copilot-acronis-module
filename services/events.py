@@ -14,9 +14,11 @@ import ipaddress
 import json
 import re
 from typing import Any
+from typing import Callable
 from typing import Dict
 from typing import List
 from typing import Optional
+from typing import Set
 from urllib.parse import urlsplit
 
 INTEGRATION = "acronis"
@@ -74,6 +76,24 @@ _FILE_SHA = "acronis_detection_file_hash_sha256"
 _PROCESS_SHA = "acronis_detection_process_image_hash_sha256"
 _FILE_MD5 = "acronis_detection_file_hash_md5"
 _PROCESS_MD5 = "acronis_detection_process_image_hash_md5"
+_PROCESS_DIGESTS = ((_PROCESS_SHA, 64), (_PROCESS_MD5, 32))
+_PROCESS_PATH = "acronis_detection_process_image_path"
+_PROCESS_NAME = "acronis_detection_process_image_name"
+# Where, by default, only an administrator can write: the installed programs' folders, and Windows's own
+# without the folders below them that any user can write to (System32\Tasks, spool\drivers\color, Temp…).
+# No ":" after the drive's, which would name a stream. Matched on a lowercased path with backslashes.
+_PROTECTED_FOLDER = re.compile(
+    r"^[a-z]:\\(?:"
+    r"program files(?: \(x86\))?\\[^:]+"
+    r"|windows\\(?:(?:system32|syswow64)\\(?:(?:windowspowershell\\v1\.0|wbem|openssh)\\)?|microsoft\.net\\framework(?:64)?\\v[\d.]+\\)?[^\\:]+"
+    r")$",
+)
+# Acronis's `path` is the folder alone: the trigger's paths get the name that goes with each.
+_NAME_OF_PATH = {
+    _PROCESS_PATH: _PROCESS_NAME,
+    "acronis_detection_parent_process_image_path": "acronis_detection_parent_process_image_name",
+    "acronis_detection_file_path": "acronis_detection_file_name",
+}
 # A detection has evidence when it names a process or a file.
 _EVIDENCE = (
     "acronis_detection_process_image_name",
@@ -221,8 +241,8 @@ def _ioc_destination(value: Any) -> Optional[str]:
     return _destination_host(text)
 
 
-def _signature(detection: Dict[str, Any]) -> Dict[str, Any]:
-    """Who signed the process's image and whether a signature holds: the first valid one, else the first.
+def _signatures(detection: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The signatures of the process's image.
 
     Read from the detection itself: `_flatten` keeps `signatures.items`, a list of objects, as JSON text.
     """
@@ -230,16 +250,53 @@ def _signature(detection: Dict[str, Any]) -> Dict[str, Any]:
     image = process.get("image") if isinstance(process.get("image"), dict) else {}
     signatures = image.get("signatures") if isinstance(image.get("signatures"), dict) else {}
     items = signatures.get("items") if isinstance(signatures.get("items"), list) else []
-    items = [item for item in items if isinstance(item, dict)]
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _is_valid(signature: Dict[str, Any]) -> bool:
+    return str(signature.get("is_valid")).lower() == "true"
+
+
+def _signature(detection: Dict[str, Any]) -> Dict[str, Any]:
+    """Who signed the process's image and whether a signature holds: the first valid one, else the first."""
+    items = _signatures(detection)
     if not items:
         return {}
-    valid = [item for item in items if item.get("is_valid") is True or str(item.get("is_valid")).lower() == "true"]
+    valid = [item for item in items if _is_valid(item)]
     chosen = (valid or items)[0]
     signer = chosen.get("signer")
     return {
         "acronis_trigger_process_signer": signer if isinstance(signer, str) else None,
         "acronis_trigger_process_signature_valid": bool(valid),
     }
+
+
+def _full_path(flat: Dict[str, Any], field: str) -> Optional[str]:
+    """The path of a detection's program or file with its name, which Acronis sends apart from the folder."""
+    folder, name = flat.get(field), flat.get(_NAME_OF_PATH[field])
+    if not folder or not name:
+        return folder
+    separator = "/" if str(folder).startswith("/") else "\\"
+    if str(folder).lower().endswith(f"{separator}{name}".lower()):
+        return folder
+    return f"{str(folder).rstrip(separator)}{separator}{name}"
+
+
+def _is_known_program(detection: Dict[str, Any], flat: Dict[str, Any]) -> bool:
+    """Whether the process is a legitimate program, whose hash says nothing about the incident.
+
+    A valid signature says so. Acronis also names the signer of Windows's own programs, and of most
+    installed ones, without calling the signature valid; that is enough only where an administrator
+    alone can write, since anyone can copy a signature onto a file of their own.
+    """
+    signatures = _signatures(detection)
+    if any(_is_valid(item) for item in signatures):
+        return True
+    if not flat.get(_PROCESS_NAME):
+        return False
+    path = str(_full_path(flat, _PROCESS_PATH) or "").replace("/", "\\").lower()
+    named = any(isinstance(item.get("signer"), str) and item["signer"].strip() for item in signatures)
+    return named and bool(_PROTECTED_FOLDER.match(path)) and "\\..\\" not in path
 
 
 def _listed(values: List[Any]) -> List[Any]:
@@ -251,10 +308,27 @@ def _listed(values: List[Any]) -> List[Any]:
     return list(seen)[:MAX_LISTED]
 
 
+def _indicators(
+    flat: List[Dict[str, Any]],
+    file_field: str,
+    process_field: str,
+    digest: Callable[[Any], Optional[str]],
+    known: Set[Optional[str]],
+) -> List[str]:
+    """The digests of the detections' files and of their processes, but for the known programs'."""
+    found = []
+    for detection in flat:
+        found.append(digest(detection.get(file_field)))
+        process = digest(detection.get(process_field))
+        found.append(process if process not in known else None)
+    return _listed(found)
+
+
 def incident_evidence(detections: List[Dict[str, Any]]) -> Dict[str, Any]:
     """What an incident's detections say about it: its trigger detection's evidence, the hashes,
     files, processes and MITRE ids of all of them, and its IoC: the trigger's destination (a blocked
-    URL), else its file's hash, else its process's, else the first hash listed."""
+    URL), else its file's hash, else its process's, else the first hash listed. A legitimate program's
+    hash is neither listed nor the IoC (`_is_known_program`); the trigger's own fields keep it."""
     pairs = [(d, _flatten(d, "acronis_detection", {})) for d in detections if isinstance(d, dict)]
     flat = [f for _, f in pairs]
     trigger = next((p for p in pairs if str(p[1].get("acronis_detection_is_trigger", "")).lower() == "true"), None)
@@ -265,23 +339,26 @@ def incident_evidence(detections: List[Dict[str, Any]]) -> Dict[str, Any]:
     if trigger is not None:
         raw, flat_trigger = trigger
         for field, source in TRIGGER_FIELDS.items():
-            value = flat_trigger.get(source)
+            value = _full_path(flat_trigger, source) if source in _NAME_OF_PATH else flat_trigger.get(source)
             _put(evidence, field, _digest(value, _HASH_FIELDS[field]) if field in _HASH_FIELDS else value)
         for field, value in _signature(raw).items():
             _put(evidence, field, value)
 
-    hashes = _listed([_sha256(d.get(field)) for d in flat for field in (_FILE_SHA, _PROCESS_SHA)])
+    # By digest, so a program known from one detection is known in all of them.
+    known = {_digest(f.get(field), size) for d, f in pairs if _is_known_program(d, f) for field, size in _PROCESS_DIGESTS}
+    hashes = _indicators(flat, _FILE_SHA, _PROCESS_SHA, _sha256, known)
     mitre_ids = [part.strip() for d in flat for part in str(d.get("acronis_detection_mitre_id") or "").split(",")]
     _put(evidence, "acronis_sha256s", hashes)
-    _put(evidence, "acronis_md5s", _listed([_md5(d.get(field)) for d in flat for field in (_FILE_MD5, _PROCESS_MD5)]))
+    _put(evidence, "acronis_md5s", _indicators(flat, _FILE_MD5, _PROCESS_MD5, _md5, known))
     _put(evidence, "acronis_file_names", _listed([d.get("acronis_detection_file_name") for d in flat]))
     _put(evidence, "acronis_process_names", _listed([d.get("acronis_detection_process_image_name") for d in flat]))
     _put(evidence, "acronis_mitre_ids", _listed(mitre_ids))
 
+    process_sha256 = evidence.get("acronis_trigger_process_sha256")
     ioc = (
         _ioc_destination(evidence.get("acronis_trigger_dest_url"))
         or evidence.get("acronis_trigger_file_sha256")
-        or evidence.get("acronis_trigger_process_sha256")
+        or (process_sha256 if process_sha256 not in known else None)
         or (hashes[0] if hashes else None)
     )
     _put(evidence, "acronis_ioc", ioc)

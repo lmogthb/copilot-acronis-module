@@ -321,7 +321,7 @@ def test_a_new_incident_carries_the_evidence_of_its_trigger_detection():
     assert event["acronis_trigger_file_path"] == "C:\\Users\\jdoe\\Downloads\\invoice.exe"
     assert event["acronis_trigger_file_sha256"] == FILE_SHA
     assert event["acronis_ioc"] == FILE_SHA
-    assert event["acronis_sha256s"] == f"{FILE_SHA}, {PROCESS_SHA}"
+    assert event["acronis_sha256s"] == FILE_SHA
     assert event["acronis_file_names"] == "invoice.exe"
     assert event["acronis_process_names"] == "powershell.exe"
     assert event["acronis_mitre_ids"] == "T1059.001"
@@ -411,7 +411,8 @@ def test_the_ioc_prefers_the_file_then_the_process_then_the_first_listed():
     with_file = incident_event(_incident_with([_evidence_detection(is_trigger=True)]), change="new", customer_code="acme")
     assert with_file["acronis_ioc"] == FILE_SHA
 
-    process_only = _incident_with([_evidence_detection(is_trigger=True, file={"name": "invoice.exe"})])
+    unsigned = {"image": {"name": "dropper.exe", "hash": {"sha256": PROCESS_SHA}}}
+    process_only = _incident_with([_evidence_detection(is_trigger=True, file={"name": "invoice.exe"}, process=unsigned)])
     assert incident_event(process_only, change="new", customer_code="acme")["acronis_ioc"] == PROCESS_SHA
 
     other_sha = _sha("another detection's file")
@@ -448,7 +449,7 @@ def test_an_updated_incident_carries_the_evidence_too():
     assert event["acronis_change"] == "updated"
     assert event["acronis_trigger_process_command_line"] == "powershell.exe -nop -w hidden -enc ZQBjAGgAbwA="
     assert event["acronis_ioc"] == FILE_SHA
-    assert event["acronis_sha256s"] == f"{FILE_SHA}, {PROCESS_SHA}"
+    assert event["acronis_sha256s"] == FILE_SHA
 
 
 def test_mitre_ids_from_lists_and_text_are_listed_once():
@@ -495,7 +496,7 @@ def test_many_detections_of_the_same_file_list_it_once():
 
     event = incident_event(_incident_with(detections), change="new", customer_code="acme")
 
-    assert event["acronis_sha256s"] == f"{FILE_SHA}, {PROCESS_SHA}"
+    assert event["acronis_sha256s"] == FILE_SHA
     assert event["acronis_file_names"] == "invoice.exe"
     assert event["acronis_process_names"] == "powershell.exe"
     assert event["acronis_mitre_ids"] == "T1059.001"
@@ -516,7 +517,7 @@ def test_the_trigger_carries_its_description_hashes_signature_and_parent():
     assert event["acronis_trigger_parent_process_pid"] == 4100
     assert event["acronis_trigger_file_md5"] == FILE_MD5
     assert event["acronis_trigger_file_sha1"] == FILE_SHA1
-    assert event["acronis_md5s"] == f"{FILE_MD5}, {PROCESS_MD5}"
+    assert event["acronis_md5s"] == FILE_MD5
     # The parent process's hashes describe the trigger, they are not the incident's.
     assert PARENT_SHA not in event["acronis_sha256s"]
 
@@ -587,7 +588,15 @@ def _url_incident(dest, blocked=True):
         "is_trigger": True,
         "is_blocked": blocked,
         "dest_url": dest,
-        "process": {"image": {"name": "msedge.exe", "path": "C:\\Program Files\\Edge\\msedge.exe", "hash": {"sha256": BROWSER_SHA}}},
+        "process": {
+            "image": {
+                "name": "msedge.exe",
+                "path": "C:\\Program Files\\Edge\\msedge.exe",
+                "hash": {"sha256": BROWSER_SHA},
+                # As Acronis answers for an installed browser: its signer, not called valid.
+                "signatures": {"items": [{"signer": "Contoso", "issuer": "Contoso CA", "is_valid": False}], "os": "WINDOWS"},
+            },
+        },
     }
     incident = _incident_with([detection])
     incident["incident_categories"] = ["URL_BLOCKED"]
@@ -620,11 +629,18 @@ TOO_LONG_DOMAIN = ("a" * 60 + ".") * 4 + "example"
 @pytest.mark.parametrize(
     "dest", ["two words.example", "localhost", "malicious.example\nInjected: line", "\u202emalicious.example", TOO_LONG_DOMAIN]
 )
-def test_a_destination_without_a_host_copilot_can_store_leaves_the_ioc_to_the_hash(dest):
+def test_a_destination_without_a_host_copilot_can_store_is_no_ioc_and_neither_is_the_browser(dest):
     event = incident_event(_url_incident(dest), change="new", customer_code="acme")
 
-    assert event["acronis_ioc"] == BROWSER_SHA
+    assert "acronis_ioc" not in event
+    assert event["acronis_trigger_process_sha256"] == BROWSER_SHA
     assert event["acronis_trigger_dest_url"] == dest
+
+
+def test_blocked_urls_in_one_browser_share_no_hash():
+    event = incident_event(_url_incident("malicious.example"), change="new", customer_code="acme")
+
+    assert "acronis_sha256s" not in event
 
 
 def test_a_blocked_url_is_named_in_the_title():
@@ -674,8 +690,8 @@ def test_an_empty_or_zero_file_digest_is_no_evidence(empty):
     event = incident_event(_incident_with([detection]), change="new", customer_code="acme")
 
     assert "acronis_trigger_file_sha256" not in event
-    assert event["acronis_ioc"] == PROCESS_SHA
-    assert empty not in event["acronis_sha256s"]
+    assert "acronis_ioc" not in event
+    assert "acronis_sha256s" not in event
 
 
 def test_an_incident_without_a_destination_keeps_its_title():
@@ -690,3 +706,133 @@ def test_the_ioc_rules_are_copilots():
     assert events._IOC_DOMAIN.pattern == r"^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$"
     assert events._IOC_URL.pattern == r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$"
     assert events.MAX_IOC_LENGTH == 250
+
+
+# --- the hash of a legitimate program is no indicator ---
+
+VALID = [{"thumbprint": "00aa", "signer": "Contoso", "issuer": "Contoso CA", "is_valid": True}]
+# What Acronis answers for Windows's own programs: the signer, with a signature it doesn't call valid.
+NOT_VALID = [{"thumbprint": "00aa", "signer": "Contoso", "issuer": "Contoso CA", "is_valid": False}]
+SYSTEM32 = "C:\\Windows\\System32\\cscript.exe"
+DOWNLOADS = "C:\\Users\\jdoe\\Downloads\\cscript.exe"
+
+
+def _process(path, signatures, sha256=PROCESS_SHA, md5=PROCESS_MD5):
+    # As Acronis answers: `path` is the folder alone, and `name` the program.
+    folder, _, name = (path or "cscript.exe").replace("/", "\\").rpartition("\\")
+    image = {"name": name, "path": folder or None, "hash": {"sha256": sha256, "md5": md5}}
+    if signatures is not None:
+        image["signatures"] = {"items": signatures, "os": "WINDOWS"}
+    return {"image": image}
+
+
+def _process_only(path, signatures, **overrides):
+    detection = _evidence_detection(is_trigger=True, file={}, process=_process(path, signatures), **overrides)
+    return incident_event(_incident_with([detection]), change="new", customer_code="acme")
+
+
+@pytest.mark.parametrize(
+    "path, signatures",
+    [
+        (DOWNLOADS, VALID),
+        (None, VALID),
+        (SYSTEM32, NOT_VALID),
+        ("c:/windows/syswow64/cscript.exe", NOT_VALID),
+        ("C:\\Windows\\explorer.exe", NOT_VALID),
+        ("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", NOT_VALID),
+        ("C:\\Windows\\SysWOW64\\wbem\\WMIC.exe", NOT_VALID),
+        ("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe", NOT_VALID),
+        ("C:\\Program Files\\Browser\\browser.exe", NOT_VALID),
+        ("D:\\Program Files (x86)\\Browser\\browser.exe", NOT_VALID),
+    ],
+)
+def test_a_signed_programs_hash_is_no_indicator(path, signatures):
+    event = _process_only(path, signatures)
+
+    for field in ("acronis_ioc", "acronis_sha256s", "acronis_md5s"):
+        assert field not in event
+    # The analyst still has it.
+    assert event["acronis_trigger_process_sha256"] == PROCESS_SHA
+    assert event["acronis_trigger_process_md5"] == PROCESS_MD5
+
+
+@pytest.mark.parametrize(
+    "path, signatures",
+    [
+        (DOWNLOADS, NOT_VALID),  # a signature copied from a real program
+        (DOWNLOADS, None),
+        (SYSTEM32, None),
+        (SYSTEM32, []),
+        (SYSTEM32, [{"signer": " ", "is_valid": False}]),
+        (SYSTEM32, "Contoso"),
+        (None, NOT_VALID),
+        ("C:\\Windows\\Temp\\cscript.exe", NOT_VALID),
+        # Folders under Windows's own where any user can write, and a stream written beside a folder.
+        ("C:\\Windows\\System32\\spool\\drivers\\color\\cscript.exe", NOT_VALID),
+        ("C:\\Windows\\System32\\Tasks\\cscript.exe", NOT_VALID),
+        ("C:\\Windows\\SysWOW64\\com\\dmp\\cscript.exe", NOT_VALID),
+        ("C:\\Windows\\Temp:cscript.exe", NOT_VALID),
+        ("C:\\Windows\\System32\\Tasks:cscript.exe", NOT_VALID),
+        ("C:\\Program Files\\Browser:cscript.exe", NOT_VALID),
+        ("C:\\Windows\\System32\\..\\Temp\\cscript.exe", NOT_VALID),
+        ("C:\\Users\\jdoe\\Windows\\System32\\cscript.exe", NOT_VALID),
+        ("C:\\Program Files Update\\cscript.exe", NOT_VALID),
+    ],
+)
+def test_any_other_programs_hash_stays_an_indicator(path, signatures):
+    event = _process_only(path, signatures)
+
+    assert event["acronis_ioc"] == event["acronis_sha256s"] == PROCESS_SHA
+    assert event["acronis_md5s"] == PROCESS_MD5
+
+
+def test_a_file_is_an_indicator_whatever_opened_it():
+    detection = _evidence_detection(is_trigger=True, process=_process(SYSTEM32, NOT_VALID))
+    event = incident_event(_incident_with([detection]), change="new", customer_code="acme")
+
+    assert event["acronis_ioc"] == event["acronis_sha256s"] == FILE_SHA
+    assert event["acronis_md5s"] == FILE_MD5
+
+
+def test_a_program_known_from_one_detection_is_known_in_all():
+    detections = [
+        _evidence_detection(event_id="evt-1", is_trigger=True, file={}, process=_process(None, None)),
+        _evidence_detection(event_id="evt-2", file={}, process=_process(SYSTEM32, NOT_VALID)),
+        _evidence_detection(event_id="evt-3", file={}, process=_process(DOWNLOADS, None, _sha("dropper"), "ab" * 16)),
+    ]
+    event = incident_event(_incident_with(detections), change="new", customer_code="acme")
+
+    assert event["acronis_ioc"] == event["acronis_sha256s"] == _sha("dropper")
+    assert event["acronis_md5s"] == "ab" * 16
+
+
+@pytest.mark.parametrize("folder", ["C:\\Windows\\Temp", "C:\\Windows\\Tasks", "C:\\Windows\\System32", "C:\\Program Files\\Browser"])
+def test_a_folder_without_a_programs_name_is_no_known_program(folder):
+    image = {"path": folder, "hash": {"sha256": PROCESS_SHA}, "signatures": {"items": NOT_VALID, "os": "WINDOWS"}}
+    detection = _evidence_detection(is_trigger=True, file={}, process={"image": image})
+    event = incident_event(_incident_with([detection]), change="new", customer_code="acme")
+
+    assert event["acronis_ioc"] == PROCESS_SHA
+
+
+@pytest.mark.parametrize(
+    "path, name, full",
+    [
+        ("C:\\Windows\\System32", "cscript.exe", "C:\\Windows\\System32\\cscript.exe"),
+        ("C:\\", "cscript.exe", "C:\\cscript.exe"),
+        ("C:\\Windows\\System32\\CScript.exe", "cscript.exe", "C:\\Windows\\System32\\CScript.exe"),
+        ("/usr/bin", "python3", "/usr/bin/python3"),
+        ("/", "init", "/init"),
+        ("C:\\Windows\\System32", None, "C:\\Windows\\System32"),
+        (None, "cscript.exe", None),
+    ],
+)
+def test_the_triggers_paths_name_the_program_and_the_file(path, name, full):
+    image = {"name": name, "path": path}
+    detection = _evidence_detection(
+        is_trigger=True, process={"image": image}, parent_process={"image": image}, file={"name": name, "path": path}
+    )
+    event = incident_event(_incident_with([detection]), change="new", customer_code="acme")
+
+    for field in ("process_path", "parent_process_path", "file_path"):
+        assert event.get(f"acronis_trigger_{field}") == full

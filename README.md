@@ -60,10 +60,20 @@ SHA-256, SHA-1 and MD5). All of its detections give `acronis_sha256s`, `acronis_
 `acronis_file_names`, `acronis_process_names` and `acronis_mitre_ids`, each value once and at most
 20 of each. A value that is not a digest of its kind is never used.
 
+Acronis sends a path as the folder alone; the trigger's `_path` fields join the name to it.
+
+A legitimate program's hash is not an indicator, so it is in neither list nor `acronis_ioc`; the
+trigger's own fields keep it. That is a process whose signature is valid, or one with a named signer
+in a folder only an administrator can write (`System32`, `Program Files`…): Acronis names the signer of
+Windows's own programs, and of most installed ones, with `is_valid: false`. A signer alone is not
+enough, since a signature can be copied onto any file, so a program installed in a user's folder
+(`AppData`) stays an indicator unless its signature is valid. A detection's file is always listed.
+
 `acronis_ioc` is the one indicator CoPilot takes as the alert's IoC: the trigger's destination (a
 blocked URL's domain, IP or URL) when CoPilot can type it and store it (its IoC column holds 250
 characters), else that destination's domain or IP (`malicious.example` for
-`malicious.example/path`), else its file's SHA-256, else its process's, else the first listed. The
+`malicious.example/path`), else its file's SHA-256, else its process's, else the first listed; an
+incident can have none. The
 domain and URL rules are CoPilot's own, copied in `services/events.py`. A digest of nothing (of the
 empty input, or all zeros) is never used. When the trigger has a destination, the title says so and
 names only its domain or IP, since an endpoint chooses the rest of it:
