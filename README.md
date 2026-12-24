@@ -47,6 +47,39 @@ objects as JSON text. Each event has `integration=acronis`, `customer_code`, `ac
 happened in Acronis) and a readable `message`, e.g.
 `Acronis EDR: new incident #103 [HIGH] MALICIOUS on WS-ACME-01`. No event sets `timestamp` (Graylog
 uses the reception time), `syslog_type`, `source` or `id`.
+No `acronis_*` value is longer than 16,000 bytes (`MAX_TEXT_BYTES`), well short of the 32,766 bytes
+over which OpenSearch refuses a whole document for one keyword; a lone surrogate is written `\udc80`.
+
+An `edr_incident` also carries what its detections say, so the alert CoPilot raises for it does too.
+The detection that triggered it (the one with `is_trigger`, else the first naming a process or a
+file) gives `acronis_trigger_*`: its threat, description, confidence, verdict, engine, whether it
+was blocked, MITRE id and destination; its process (name, path, command line, account, PID, whether
+elevated, start time, SHA-256 and MD5, and who signed it and whether that signature is valid); its
+parent process (name, path, command line, account, PID, SHA-256 and MD5); and its file (name, path,
+SHA-256, SHA-1 and MD5). All of its detections give `acronis_sha256s`, `acronis_md5s`,
+`acronis_file_names`, `acronis_process_names` and `acronis_mitre_ids`, each value once and at most
+20 of each. A value that is not a digest of its kind is never used.
+
+Acronis sends a path as the folder alone; the trigger's `_path` fields join the name to it.
+
+A legitimate program's hash is not an indicator, so it is in neither list nor `acronis_ioc`; the
+trigger's own fields keep it. That is a process whose signature is valid, or one with a named signer
+in a folder only an administrator can write (`System32`, `Program Files`…): Acronis names the signer of
+Windows's own programs, and of most installed ones, with `is_valid: false`. A signer alone is not
+enough, since a signature can be copied onto any file, so a program installed in a user's folder
+(`AppData`) stays an indicator unless its signature is valid. A detection's file is always listed.
+
+`acronis_ioc` is the one indicator CoPilot takes as the alert's IoC: the trigger's destination (a
+blocked URL's domain, IP or URL) when CoPilot can type it and store it (its IoC column holds 250
+characters), else that destination's domain or IP (`malicious.example` for
+`malicious.example/path`), else its file's SHA-256, else its process's, else the first listed; an
+incident can have none. The
+domain and URL rules are CoPilot's own, copied in `services/events.py`. A digest of nothing (of the
+empty input, or all zeros) is never used. When the trigger has a destination, the title says so and
+names only its domain or IP, since an endpoint chooses the rest of it:
+`Acronis EDR: new incident #103 [HIGH] MALICIOUS on WS-ACME-01: URL blocked: malicious.example`
+(`: URL:` when Acronis didn't block it, and no name when the destination has none).
+The lists are for reading; to search for one hash, use the `edr_detection` events.
 
 The Event Shipper input on Graylog needs its JSON extractor on `message` (not flattened, key
 separator `_`, list separator `, `, no key prefix), as for CoPilot's other module containers.
